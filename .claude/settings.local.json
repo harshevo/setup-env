@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(chmod +x /Users/harshevo/.local/scripts/tmux-dev)"
+    ]
+  }
+}

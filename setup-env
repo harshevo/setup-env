@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_SSH="git@github.com:harshevo/Nvim-evo.git"
+NVIM_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/nvim"
+
+if [[ -t 1 ]]; then
+  C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'
+  C_BLUE=$'\033[34m'; C_GREEN=$'\033[32m'
+  C_YELLOW=$'\033[33m'; C_RED=$'\033[31m'; C_DIM=$'\033[2m'
+else
+  C_RESET=""; C_BOLD=""; C_BLUE=""; C_GREEN=""; C_YELLOW=""; C_RED=""; C_DIM=""
+fi
+
+log_step()  { printf "%s==>%s %s%s%s\n" "$C_BLUE"   "$C_RESET" "$C_BOLD" "$*" "$C_RESET"; }
+log_ok()    { printf "  %s✔%s %s\n"     "$C_GREEN"  "$C_RESET" "$*"; }
+log_skip()  { printf "  %s•%s %s%s%s\n" "$C_YELLOW" "$C_RESET" "$C_DIM" "$*" "$C_RESET"; }
+log_info()  { printf "  %s…%s %s\n"     "$C_DIM"    "$C_RESET" "$*"; }
+log_err()   { printf "  %s✘%s %s\n"     "$C_RED"    "$C_RESET" "$*" >&2; }
+
+detect_os() {
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    echo "macos"
+  elif [[ -f /etc/arch-release ]] || command -v pacman >/dev/null 2>&1; then
+    echo "arch"
+  elif [[ -f /etc/debian_version ]] || command -v apt-get >/dev/null 2>&1; then
+    echo "debian"
+  else
+    echo "unknown"
+  fi
+}
+
+# bin_for_pkg <os> <pkg> -> binary name to probe with `command -v`
+bin_for_pkg() {
+  local os="$1" pkg="$2"
+  case "$pkg" in
+    ripgrep) echo "rg" ;;
+    fd-find) echo "fdfind" ;;
+    *)       echo "$pkg" ;;
+  esac
+}
+
+install_one() {
+  local os="$1" pkg="$2"
+  local bin; bin=$(bin_for_pkg "$os" "$pkg")
+
+  if command -v "$bin" >/dev/null 2>&1; then
+    log_skip "$pkg already installed ($(command -v "$bin"))"
+    return 0
+  fi
+
+  log_info "installing $pkg via $os package manager"
+  case "$os" in
+    macos)  brew install "$pkg" ;;
+    debian) sudo apt-get install -y "$pkg" ;;
+    arch)   sudo pacman -S --needed --noconfirm "$pkg" ;;
+    *)      log_err "Unsupported OS for $pkg"; return 1 ;;
+  esac
+  log_ok "$pkg installed"
+}
+
+ensure_pm_ready() {
+  local os="$1"
+  case "$os" in
+    macos)
+      if ! command -v brew >/dev/null 2>&1; then
+        log_err "Homebrew not found. Install from https://brew.sh"
+        exit 1
+      fi
+      ;;
+    debian)
+      log_info "running apt-get update"
+      sudo apt-get update -qq
+      ;;
+    arch)
+      log_info "syncing pacman databases"
+      sudo pacman -Sy --noconfirm >/dev/null
+      ;;
+  esac
+}
+
+clone_or_pull_nvim() {
+  log_step "Nvim-evo config"
+  if [[ -d "$NVIM_DIR/.git" ]]; then
+    local origin
+    origin=$(git -C "$NVIM_DIR" remote get-url origin 2>/dev/null || echo "")
+    log_info "existing repo at $NVIM_DIR (origin: $origin)"
+    git -C "$NVIM_DIR" pull --ff-only
+    log_ok "Nvim-evo updated"
+  elif [[ -e "$NVIM_DIR" ]]; then
+    log_err "$NVIM_DIR exists but is not a git repo. Aborting to avoid data loss."
+    exit 1
+  else
+    log_info "cloning $REPO_SSH -> $NVIM_DIR"
+    mkdir -p "$(dirname "$NVIM_DIR")"
+    git clone "$REPO_SSH" "$NVIM_DIR"
+    log_ok "Nvim-evo cloned"
+  fi
+}
+
+install_sd_function() {
+  log_step "sd() shell function"
+  local rc
+  if [[ "${SHELL:-}" == *"zsh"* ]]; then
+    rc="$HOME/.zshrc"
+  else
+    rc="$HOME/.bashrc"
+  fi
+
+  local marker="# >>> sd() fzf directory jumper >>>"
+  local end_marker="# <<< sd() fzf directory jumper <<<"
+
+  if [[ -f "$rc" ]] && grep -qF "$marker" "$rc"; then
+    log_skip "sd() already present in $rc"
+    return
+  fi
+
+  cat >> "$rc" <<EOF
+
+$marker
+sd() {
+  local dir
+  dir=\$(fd --type d --hidden --exclude .git . "\${1:-\$HOME}" 2>/dev/null | fzf --prompt="cd> ") || return
+  cd "\$dir"
+}
+$end_marker
+EOF
+  log_ok "sd() appended to $rc"
+}
+
+main() {
+  local os
+  os=$(detect_os)
+
+  log_step "Environment"
+  log_info "OS: $os"
+  log_info "Shell: ${SHELL:-unknown}"
+  log_info "Nvim config: $NVIM_DIR"
+
+  if [[ "$os" == "unknown" ]]; then
+    log_err "Unsupported OS. Aborting."
+    exit 1
+  fi
+
+  log_step "Package manager"
+  ensure_pm_ready "$os"
+
+  local fd_pkg="fd-find"
+  if [[ "$os" == "macos" || "$os" == "arch" ]]; then
+    fd_pkg="fd"
+  fi
+
+  log_step "Installing tools"
+  install_one "$os" fzf
+  install_one "$os" "$fd_pkg"
+  install_one "$os" ripgrep
+  install_one "$os" tmux
+
+  if [[ "$os" == "debian" ]] && ! command -v fd >/dev/null 2>&1 && command -v fdfind >/dev/null 2>&1; then
+    mkdir -p "$HOME/.local/bin"
+    ln -sf "$(command -v fdfind)" "$HOME/.local/bin/fd"
+    log_ok "linked fdfind -> ~/.local/bin/fd (ensure ~/.local/bin is on PATH)"
+  fi
+
+  clone_or_pull_nvim
+  install_sd_function
+
+  log_step "Summary"
+  for b in fzf fd rg tmux nvim; do
+    if command -v "$b" >/dev/null 2>&1; then
+      log_ok "$b -> $(command -v "$b")"
+    else
+      log_err "$b not on PATH"
+    fi
+  done
+
+  printf "\n%sDone.%s Open a new shell or 'source' your rc file to use sd().\n" "$C_BOLD" "$C_RESET"
+}
+
+main "$@"
